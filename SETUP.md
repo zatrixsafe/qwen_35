@@ -30,6 +30,9 @@ Qwen3.5 是**很新的混合架构**（Gated DeltaNet 线性注意力 + Gated At
 | `qwen35-serve` | vLLM 推理服务 | Python 3.12 · vllm 0.22.0（自带 torch 2.11.0+cu130 · transformers 5.9.0） |
 
 > vllm 会固定自己的 torch/transformers 版本，装进训练环境会把它冲坏，因此必须分开。
+>
+> **一键搭建**：`bash setup_env.sh`（建两个环境）。
+> **精确复现**：`env-lock/qwen35.train.lock.txt` 与 `env-lock/qwen35-serve.lock.txt` 是两个环境的 `pip freeze` 全量锁定，建好对应 python 版本的空环境后 `pip install -r <lock 文件>` 即可装出完全一致的依赖。
 
 ---
 

@@ -127,7 +127,10 @@ python eval_compare.py --hf_model outputs/qwen3_5_0_8b_sft --max_new_tokens 64
 qwen3_5/
 ├── README.md / SETUP.md           # 总览 / 环境与搭建详解
 ├── requirements.txt               # 训练依赖（含版本约束）
-├── setup_env.sh                   # 创建训练环境 qwen35
+├── env-lock/                      # 两个环境的 pip freeze 精确锁定（完全复现用）
+│   ├── qwen35.train.lock.txt
+│   └── qwen35-serve.lock.txt
+├── setup_env.sh                   # 一键创建两个环境（train + serve）
 ├── train_sft.py                   # HF Trainer 全量微调入口
 ├── run_train.sh                   # 单卡训练启动
 ├── src/data_utils.py              # 数据加载 + 对话模板 mask + collator
