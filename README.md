@@ -1,186 +1,158 @@
 # Qwen3.5-0.8B 单卡 4090 全量微调 + vLLM/SGLang 推理
 
-## 1. 项目简介
+在单张 **RTX 4090 (24GB)** 上对 **`Qwen/Qwen3.5-0.8B`** 做**全量微调（非 LoRA）**，并用 **vLLM** 部署 OpenAI 兼容服务。整条链路（训练 → 转换 → serve → 评测）已实测跑通。
 
-本项目演示如何在**单张 RTX 4090 (24GB)** 上对 **Qwen/Qwen3.5-0.8B** 进行**全量微调（Full Fine-Tuning，非 LoRA）**，并使用 **vLLM** 或 **SGLang** 部署 OpenAI 兼容的推理服务。
+> 详细环境与搭建步骤见 **[SETUP.md](SETUP.md)**；本文是总览与使用说明。
 
-Qwen3.5 采用**混合架构（Hybrid Architecture）**，在层间交替使用 **Gated DeltaNet（线性注意力 / 状态空间式）** 与 **Gated Attention（门控标准注意力）**。这种设计在长序列下兼顾效率与表达能力，但也带来两点要求：
+---
 
-- 需要**较新版本的 `transformers`**，否则会因为不认识 `Qwen3.5` 的 `model_type` / 架构而报错。
-- 线性注意力部分依赖专用 **kernel**（如 `flash-linear-attention`、`causal-conv1d`）以获得最佳速度；若未安装会**回退到纯 PyTorch 实现**，功能正常但速度较慢。
+## 1. 两个关键事实（先看，否则会踩坑）
 
-> 说明：相比 LoRA，全量微调会更新模型的全部参数，需要更多显存与显存中的优化器状态，但对小模型（0.8B）而言在 4090 上完全可行，且通常能获得更好的下游效果。
+1. **Qwen3.5 是混合架构**（Gated DeltaNet 线性注意力 + Gated Attention）。必须用 **transformers main(5.x)**，且 transformers 5.x 要求 **torch ≥ 2.7**。
+2. **`Qwen3.5-0.8B` 官方就是多模态（视觉-语言）模型**（`Qwen3_5ForConditionalGeneration`，自带 vision tower）。
+   - 我们用 `AutoModelForCausalLM` 加载，transformers 只取其中的**语言模型**部分来训练 → 微调产物是**纯文本** checkpoint。
+   - vLLM 只注册了多模态架构、不认纯文本 checkpoint，所以 **serve 前需用 `convert_to_vllm.py` 把微调好的语言模型权重塞回完整结构**，再用 `--language-model-only` 服务。
 
-## 2. 硬件 / 显存说明
+---
 
-在 **bf16 + AdamW** 配置下，0.8B 全量微调的显存占用大致包括：模型权重、梯度、AdamW 一阶/二阶动量、激活值。开启 `gradient_checkpointing` 后，0.8B 全量微调约需 **11–14GB 显存**，单卡 4090 24GB 可轻松跑起，并留有余量用于更长序列或更大 batch。
+## 2. 环境（两个隔离的 conda 环境）
 
-| 模型规模 | 全量微调 (bf16 + AdamW) | 建议 |
-|----------|------------------------|------|
-| 0.8B | 约 11–14GB | 4090 轻松运行，默认配置即可 |
-| 2B | 约 24GB 边界或超出 | 需开启 **8-bit 优化器**（`paged_adamw_8bit`）或 **DeepSpeed ZeRO-2 + offload** |
+| 环境 | 用途 | 核心栈 |
+|---|---|---|
+| `qwen35` | 训练 | Python 3.11 · torch 2.8.0+cu128 · transformers 5.x(main) · accelerate/datasets |
+| `qwen35-serve` | 推理 | Python 3.12 · vllm 0.22 (自带 torch 2.11/cu130) |
 
-> 显存与 `max_seq_len`、`per_device_train_batch_size`、`gradient_checkpointing` 强相关；OOM 时优先调这几项（见第 8 节）。
+> vLLM 会固定自己的 torch/transformers，装进训练环境会冲突，故分开。完整安装命令见 **[SETUP.md](SETUP.md)** 第 3、4 节。
 
-## 3. 环境安装
+显存：0.8B 全量微调（bf16 + 梯度检查点 + AdamW）峰值约 **6–14GB**，4090 轻松；vLLM 服务 KV cache 约 17GB。
 
-推荐使用提供的脚本一键创建 conda 环境（`qwen35`，Python 3.11）并安装依赖：
+---
 
-```bash
-bash setup_env.sh
+## 3. 数据准备
+
+JSONL，每行一个样本，推荐 messages 对话格式：
+
+```json
+{"messages":[{"role":"user","content":"你好，介绍一下你自己"},{"role":"assistant","content":"我是……"}]}
 ```
 
-或手动安装：
+也兼容 Alpaca 格式（`{instruction, input, output}`，自动转换）。把数据放到 `data/train.jsonl`，可参考 `data/sample.jsonl`。
+数据加载 / 对话模板渲染 / assistant-only loss mask / collator 见 `src/data_utils.py`。
+
+---
+
+## 4. 训练
 
 ```bash
-conda create -n qwen35 python=3.11 -y
 conda activate qwen35
-pip install -r requirements.txt
+bash run_train.sh                 # 调用 train_sft.py
 ```
 
-> **关于线性注意力 kernel：** `flash-linear-attention` 和 `causal-conv1d` 对编译环境（CUDA / 工具链）较敏感，可能装不上。**装不上时可在 `requirements.txt` 中将其注释掉**，模型会自动回退到较慢的纯 PyTorch 实现，训练与推理仍可正常进行，只是速度下降。
->
-> 此外请确保 `transformers` 为较新版本（见第 8 节），否则会无法识别 Qwen3.5 的混合架构。
+关键默认超参：
 
-## 4. 数据准备
+| 超参 | 默认 | 说明 |
+|---|---|---|
+| `learning_rate` | `1e-5` | 全量微调用较小 lr |
+| `num_train_epochs` | `3` | |
+| `per_device_train_batch_size` | `1` | |
+| `gradient_accumulation_steps` | `16` | 等效 batch=16 |
+| `max_seq_len` | `2048` | |
+| 精度 | `bf16` | |
+| `gradient_checkpointing` | 开 | 省显存 |
+| loss | **assistant-only** | 仅对 assistant 回复计 loss |
 
-训练数据为 **JSONL** 格式，每行一个样本。推荐使用 messages 对话格式：
+改超参直接编辑 `run_train.sh`。显存吃紧（如换 2B）可加 `--optim paged_adamw_8bit`，或 `--deepspeed configs/ds_zero2_offload.json`。
+产物保存在 `outputs/qwen3_5_0_8b_sft/`。
 
-```json
-{"messages":[{"role":"user","content":"你好，介绍一下你自己"},{"role":"assistant","content":"我是一个由 Qwen3.5 微调而来的助手……"}]}
-```
+---
 
-也**兼容 Alpaca 格式**（`{instruction, input, output}`），会被自动转换为对话格式：
-
-```json
-{"instruction":"把下面的句子翻译成英文","input":"今天天气很好","output":"The weather is nice today."}
-```
-
-使用步骤：
-
-1. 把你的训练数据放到 `data/train.jsonl`。
-2. 可参考示例文件 `data/sample.jsonl` 了解格式。
-
-数据加载、对话模板渲染（SFT 预处理）与 batch 拼接（collator）逻辑见 `src/data_utils.py`。
-
-## 5. 训练
-
-一键启动单卡全量微调：
+## 5. 转换为 vLLM 可服务格式
 
 ```bash
-bash run_train.sh
+conda activate qwen35
+python convert_to_vllm.py --ft_dir outputs/qwen3_5_0_8b_sft
+# 产出 outputs/qwen3_5_0_8b_sft_vllm/（完整多模态结构，LM 权重=你的微调权重）
 ```
 
-该脚本调用 `train_sft.py`（基于 HuggingFace `Trainer`）。关键超参默认值如下：
+该步把微调的语言模型权重写回原始多模态结构、保留官方 vision tower（已验证微调权重 **320/320 bit 级一致**）。
 
-| 超参 | 默认值 | 说明 |
-|------|--------|------|
-| `learning_rate` | `1e-5` | 全量微调建议较小学习率 |
-| `num_train_epochs` | `3` | 训练轮数 |
-| `per_device_train_batch_size` | `1` | 单卡 batch size |
-| `gradient_accumulation_steps` | `16` | 等效 batch = 1 × 16 = 16 |
-| `max_seq_len` | `2048` | 最大序列长度 |
-| 精度 | `bf16` | 4090 原生支持 |
-| `gradient_checkpointing` | 开启 | 显著降低显存 |
-| loss 计算 | **assistant-only** | 仅对 assistant 回复部分计算 loss，user/prompt 部分被 mask |
+---
 
-**修改超参：** 直接编辑 `run_train.sh` 中传给 `train_sft.py` 的命令行参数即可，例如调整 `--learning_rate`、`--num_train_epochs`、`--max_seq_len`、`--per_device_train_batch_size`、`--gradient_accumulation_steps` 等。
-
-**切换到 DeepSpeed（备选方案）：** 当显存吃紧（如换更大模型）时，可启用 DeepSpeed ZeRO-2 + offload。在启动命令中加上：
+## 6. 推理服务（OpenAI 兼容，端口 8000）
 
 ```bash
---deepspeed configs/ds_zero2_offload.json
+conda activate qwen35-serve
+MODEL_PATH=outputs/qwen3_5_0_8b_sft_vllm bash serve_vllm.sh    # 或 serve_sglang.sh
 ```
 
-该配置将优化器状态 offload 到 CPU，进一步降低显存占用（代价是速度下降）。
+`serve_vllm.sh` 已内置关键配置：`--language-model-only`（只加载语言模型）+ `VLLM_USE_FLASHINFER_SAMPLER=0`（绕开无 nvcc 时的 flashinfer JIT 编译）。
 
-## 6. 推理加速
-
-训练完成后，可用 **vLLM** 或 **SGLang** 启动 **OpenAI 兼容**的推理服务（**二选一**，均监听端口 **8000**）。
-
-**方式一：vLLM**
+**测试：**
 
 ```bash
-bash serve_vllm.sh
+python infer_test.py --prompt "你好"          # openai 客户端（流式）
+python infer_test.py --no-server --model outputs/qwen3_5_0_8b_sft --prompt "你好"   # 不连服务，本地transformers生成
+
+# curl（注意 model 用 served-model-name: qwen3.5-0.8b-sft）
+curl http://localhost:8000/v1/chat/completions -H "Content-Type: application/json" -d '{
+  "model": "qwen3.5-0.8b-sft",
+  "messages": [{"role": "user", "content": "用一句话介绍你自己"}],
+  "temperature": 1.0, "top_p": 1.0, "extra_body": {"top_k": 20}
+}'
+
+# 停止服务
+pkill -f "vllm serve"
 ```
 
-**方式二：SGLang**
+> 官方推荐采样：`temperature=1.0, top_p=1.0, top_k=20`。
+
+---
+
+## 7. 评测：vLLM vs transformers 一致性
+
+`eval_compare.py` 在**相同输入 token + greedy 解码**下对比"transformers 本地加载微调模型"与"vLLM 服务"的输出：
 
 ```bash
-bash serve_sglang.sh
+conda activate qwen35      # 需能本地加载模型 + 访问运行中的服务
+python eval_compare.py --hf_model outputs/qwen3_5_0_8b_sft --max_new_tokens 64
 ```
 
-> 两者都提供与 OpenAI API 兼容的接口（`/v1/chat/completions` 等），按需选择其一即可。
+实测 **12/12 prompt 输出逐字一致、字符级 100%** → 证明转换无损、服务行为与本地模型等价。
 
-**curl 示例：**
+---
 
-```bash
-curl http://localhost:8000/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "qwen3.5-0.8b",
-    "messages": [{"role": "user", "content": "用一句话介绍你自己"}],
-    "temperature": 1.0,
-    "top_p": 1.0,
-    "top_k": 20
-  }'
-```
-
-**Python 客户端示例：**
-
-```bash
-# 连接已启动的服务（端口 8000）
-python infer_test.py
-
-# 不启服务，直接本地加载模型生成
-python infer_test.py --no-server
-```
-
-> **官方推荐采样参数：** `temperature=1.0`、`top_p=1.0`、`top_k=20`。建议沿用以获得稳定生成效果。
-
-## 7. 目录结构
+## 8. 目录结构
 
 ```
 qwen3_5/
-├── README.md                      # 本文档
-├── requirements.txt               # Python 依赖
-├── setup_env.sh                   # 创建 conda 环境 qwen35 并安装依赖
-├── run_train.sh                   # 单卡全量微调启动脚本
+├── README.md / SETUP.md           # 总览 / 环境与搭建详解
+├── requirements.txt               # 训练依赖（含版本约束）
+├── setup_env.sh                   # 创建训练环境 qwen35
 ├── train_sft.py                   # HF Trainer 全量微调入口
-├── serve_vllm.sh                  # vLLM OpenAI 兼容服务（端口 8000）
-├── serve_sglang.sh                # SGLang OpenAI 兼容服务（端口 8000）
-├── infer_test.py                  # 推理客户端测试（支持 --no-server 本地生成）
-├── configs/
-│   └── ds_zero2_offload.json      # DeepSpeed ZeRO-2 + offload 备选配置
-├── src/
-│   └── data_utils.py              # 数据加载 + 对话模板 SFT 预处理 + collator
-└── data/
-    ├── sample.jsonl               # 示例数据
-    └── train.jsonl                # 你的训练数据（自行准备）
+├── run_train.sh                   # 单卡训练启动
+├── src/data_utils.py              # 数据加载 + 对话模板 mask + collator
+├── configs/ds_zero2_offload.json  # DeepSpeed 备选（更大模型用）
+├── convert_to_vllm.py             # 纯文本 checkpoint → vLLM 可服务结构
+├── serve_vllm.sh / serve_sglang.sh# OpenAI 兼容服务（端口 8000）
+├── infer_test.py                  # 推理客户端（含 --no-server 本地生成）
+├── eval_compare.py                # vLLM vs transformers 一致性评测
+└── data/sample.jsonl              # 示例数据（train.jsonl 自备，已 gitignore）
 ```
 
-## 8. 常见问题（FAQ）
+---
 
-**Q1. 显存不足 / OOM 怎么办？**
+## 9. 常见问题（FAQ）
 
-按以下顺序逐步调整：
+**报错不认识 `qwen3_5` 架构** → transformers 太旧，需 main(5.x)：`pip install "git+https://github.com/huggingface/transformers.git@main"`（且 torch ≥ 2.7）。
 
-1. 减小 `--max_seq_len`（如 2048 → 1024）。
-2. 确认 `gradient_checkpointing` 已开启。
-3. 减小 `--per_device_train_batch_size`（如已是 1，可增大 `--gradient_accumulation_steps` 维持等效 batch）。
-4. 改用 8-bit 优化器：将优化器设为 `paged_adamw_8bit`，大幅降低优化器状态显存。
-5. 仍不够则启用 DeepSpeed offload（见第 5 节，`configs/ds_zero2_offload.json`）。
+**`import transformers` 崩在 `torch.float8_e8m0fnu`** → torch < 2.7，升级到 2.8.0+cu128。
 
-**Q2. 线性注意力 kernel 装不上（flash-linear-attention / causal-conv1d 编译失败）？**
+**训练启动时 deepspeed/CUDA_HOME 报错** → 本机无 CUDA toolkit；训练环境**不要装 deepspeed**（已说明）。
 
-把它们从 `requirements.txt` 中注释掉再安装即可。模型会自动**回退到纯 PyTorch 实现**，训练/推理功能不受影响，仅速度变慢。kernel 编译通常依赖匹配的 CUDA 工具链与 GCC 版本，可在环境就绪后再单独尝试安装。
+**vLLM 启动报 "Could not find nvcc" / ninja / collect2 链接失败** → flashinfer 在 JIT 编译采样 kernel。设 `VLLM_USE_FLASHINFER_SAMPLER=0`（`serve_vllm.sh` 已内置）。**不要**手动把 CUDA_HOME 指向 pip 的 cu13，会触发 CUDA error 804。
 
-**Q3. 报错不认识模型架构 / `model_type` 不支持（KeyError: 'qwen3.5' 之类）？**
+**vLLM 报 "Expected Qwen3_5Config but found Qwen3_5TextConfig"** → 直接 serve 了纯文本 checkpoint；先跑 `convert_to_vllm.py`，serve 时加 `--language-model-only`。
 
-这是 **`transformers` 版本过低**导致的——旧版本不认识 Qwen3.5 的混合架构（Gated DeltaNet + Gated Attention）。请升级到支持 Qwen3.5 的较新版本：
+**`nvidia-smi` 报 "Driver/library version mismatch"** → 系统(apt)后台升级了 NVIDIA 驱动用户态但内核模块未更新，**需 `sudo reboot`**。可 `sudo apt-mark hold nvidia-driver-580` 锁版本。
 
-```bash
-pip install -U transformers
-```
-
-如仍不支持，可安装 transformers 的最新开发版（从源码安装）。同理，vLLM / SGLang 也需使用支持 Qwen3.5 架构的版本。
+**显存不足 (OOM)** → 减小 `--max_seq_len` / `--per_device_train_batch_size`（增大 grad_accum 维持等效 batch），或 `--optim paged_adamw_8bit`，或 DeepSpeed offload；服务端调小 `--max-model-len` / `--gpu-memory-utilization`。
