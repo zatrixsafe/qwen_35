@@ -1,0 +1,19 @@
+# Qwen3.5-0.8B 全量微调依赖（已在 RTX 4090 + 驱动 580 实测跑通）
+# transformers 必须用 main 分支(5.x)，才包含 Qwen3.5 混合架构(Gated DeltaNet + Gated Attention)支持
+transformers @ git+https://github.com/huggingface/transformers.git@main
+# 重要：transformers 5.x 引用了 torch.float8_e8m0fnu，要求 torch >= 2.7。
+# 实测用 torch 2.8.0 + cu128：
+#   pip install torch==2.8.0 torchvision==0.23.0 torchaudio==2.8.0 --index-url https://download.pytorch.org/whl/cu128
+torch>=2.7
+accelerate
+datasets
+bitsandbytes
+tensorboard          # Trainer 默认 report_to=tensorboard，必须装；否则启动即报错
+# 注意：不要在本环境装 deepspeed —— 若装了且本机无 CUDA toolkit(CUDA_HOME)，
+# accelerate 会在 import deepspeed 时崩溃。单卡全量微调用不到它。
+
+# 下面两个是 Qwen3.5 混合架构(线性注意力 / 因果卷积)的加速内核。
+# 装不上(常见于 CUDA 版本不匹配或无编译环境)时，可以注释掉这两行，
+# 模型会自动回退到较慢的纯 PyTorch 实现，功能不受影响，只是速度变慢。
+flash-linear-attention
+causal-conv1d>=1.4

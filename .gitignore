@@ -1,0 +1,21 @@
+# 模型产物 / 大文件
+outputs/
+*.safetensors
+*.bin
+*.pt
+*.ckpt
+
+# Python 缓存
+__pycache__/
+*.pyc
+*.pyo
+
+# 日志
+*.log
+
+# 用户私有训练数据（保留 sample.jsonl 作示例）
+data/train.jsonl
+
+# 其它
+.claude/
+.DS_Store
