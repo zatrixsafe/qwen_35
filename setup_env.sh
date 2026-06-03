@@ -51,11 +51,26 @@ setup_serve() {
   echo "    本机无系统 CUDA toolkit 时避免 flashinfer JIT 编译失败。"
 }
 
+setup_sglang() {
+  echo "==================== 创建 SGLang 环境 qwen35-sglang ===================="
+  conda create -y -n qwen35-sglang python=3.12
+  conda activate qwen35-sglang
+  # 用 PyPI 预编译 wheel（勿用 git main——要 Rust 编译器）。
+  pip install -U sglang
+  # 修 transformers(5.6) 与 kernels 的版本冲突（最新 kernels 把 version 改必填会导致 import 崩）。
+  pip install "kernels>=0.12.0,<0.13"
+  conda deactivate
+  echo "[ok] qwen35-sglang 环境就绪"
+  echo "    注意：本机无系统 CUDA toolkit 时，SGLang 启动需 nvcc/ninja/libcudart（serve_sglang.sh 已封装）。"
+  echo "    详见 SGLANG.md。建议优先用 vLLM。"
+}
+
 case "${TARGET}" in
-  train) setup_train ;;
-  serve) setup_serve ;;
-  all)   setup_train; setup_serve ;;
-  *) echo "用法: bash setup_env.sh [train|serve|all]"; exit 1 ;;
+  train)  setup_train ;;
+  serve)  setup_serve ;;
+  sglang) setup_sglang ;;
+  all)    setup_train; setup_serve ;;
+  *) echo "用法: bash setup_env.sh [train|serve|sglang|all]"; exit 1 ;;
 esac
 
 echo ""

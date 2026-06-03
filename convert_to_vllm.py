@@ -91,6 +91,14 @@ def main():
     full.save_pretrained(out_dir, safe_serialization=True)
     # tokenizer/chat_template 用微调目录的（与训练一致）
     AutoTokenizer.from_pretrained(args.ft_dir, trust_remote_code=True).save_pretrained(out_dir)
+    # 多模态处理器配置：vLLM 用 --language-model-only 时不需要，但 SGLang 加载会要求。
+    # 从原始 base 模型生成并保存 processor_config.json，让产物对两种后端都自包含。
+    try:
+        from transformers import AutoProcessor
+        AutoProcessor.from_pretrained(args.base, trust_remote_code=True).save_pretrained(out_dir)
+        print("      已保存 processor 配置（SGLang 需要）")
+    except Exception as e:  # noqa: BLE001
+        print(f"      [warn] 保存 processor 失败（vLLM 不影响；SGLang 需手动补）: {type(e).__name__}")
     print(f"[4/4] 已保存可服务 checkpoint 到: {out_dir}")
     print(f"      启动: MODEL_PATH={out_dir} bash serve_vllm.sh")
 

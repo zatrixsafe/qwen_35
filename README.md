@@ -82,10 +82,12 @@ python convert_to_vllm.py --ft_dir outputs/qwen3_5_0_8b_sft
 
 ```bash
 conda activate qwen35-serve
-MODEL_PATH=outputs/qwen3_5_0_8b_sft_vllm bash serve_vllm.sh    # 或 serve_sglang.sh
+MODEL_PATH=outputs/qwen3_5_0_8b_sft_vllm bash serve_vllm.sh
 ```
 
 `serve_vllm.sh` 已内置关键配置：`--language-model-only`（只加载语言模型）+ `VLLM_USE_FLASHINFER_SAMPLER=0`（绕开无 nvcc 时的 flashinfer JIT 编译）。
+
+> **SGLang（备选）**：也可用 `bash serve_sglang.sh`（环境 `qwen35-sglang`）。但本机无系统 CUDA toolkit 时 SGLang 启动需较多环境手术（已封装在脚本里），**推荐优先用 vLLM**。完整过程见 **[SGLANG.md](SGLANG.md)**。三后端（transformers/vLLM/SGLang）greedy 输出实测逐字一致。
 
 **测试：**
 
@@ -125,7 +127,7 @@ python eval_compare.py --hf_model outputs/qwen3_5_0_8b_sft --max_new_tokens 64
 
 ```
 qwen3_5/
-├── README.md / SETUP.md           # 总览 / 环境与搭建详解
+├── README.md / SETUP.md / SGLANG.md  # 总览 / 环境搭建 / SGLang 实战记录
 ├── requirements.txt               # 训练依赖（含版本约束）
 ├── env-lock/                      # 两个环境的 pip freeze 精确锁定（完全复现用）
 │   ├── qwen35.train.lock.txt
